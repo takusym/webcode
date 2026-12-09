@@ -91,9 +91,14 @@ export function startFrontDoor(opts: {
         if (hit) return hit;
       }
       const send = async (t: URL) => {
+        const reqHeaders = new Headers(req.headers);
+        // Bun's dev server answers 403 to Host headers it doesn't know and has
+        // no allowlist, so vouch for `tailscale serve` hosts here (the
+        // counterpart of vite.config.ts `preview.allowedHosts`).
+        if (port === devPort && u.hostname.endsWith(".ts.net")) reqHeaders.set("host", t.host);
         const res = await fetch(t, {
           method: req.method,
-          headers: req.headers,
+          headers: reqHeaders,
           body: req.body,
           redirect: "manual",
           // @ts-expect-error bun/undici streaming request bodies
