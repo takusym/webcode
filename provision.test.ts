@@ -135,6 +135,28 @@ test("clones without the existing checkout when that one is unusable", async () 
   expect(await readFile(path.join(result.folder, "data.txt"), "utf8")).toBe("shared history\n");
 });
 
+test("a submodule that cannot be cloned is reported as the cause", async () => {
+  for (const code of [`return provision(spec("feat"));`, `return createBranch(spec("new"));`]) {
+    const { home, remote } = await repoWithSibling();
+    const missing = path.join(home, "missing-lib").replace(/\\/g, "/");
+    await writeFile(path.join(remote, ".gitmodules"), `[submodule "lib"]\n\tpath = lib\n\turl = ${missing}\n`);
+    const git = (...args: string[]) => execFileP("git", args, { cwd: remote });
+    const { stdout: head } = await git("rev-parse", "HEAD");
+    await git("add", ".gitmodules");
+    await git("update-index", "--add", "--cacheinfo", `160000,${head.trim()},lib`);
+    await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Submodule");
+    await git("branch", "-f", "feat");
+
+    const { result } = await traced(home, code);
+    expect(result).toMatchObject({ ok: false, action: "error" });
+    expect(result.error).toContain("missing-lib");
+    expect(result.error).not.toContain("already exists and is not an empty directory");
+    // Git leaves this checkout behind; it must not keep looking for alternates.
+    const { stdout: config } = await execFileP("git", ["config", "--local", "--list"], { cwd: result.folder });
+    expect(config).not.toContain("submodule.alternate");
+  }
+}, 20_000);
+
 test("a missing branch is reported without a second clone attempt", async () => {
   const { home } = await repoWithSibling();
   const { result, commands } = await traced(home, `return provision(spec("nope"));`);

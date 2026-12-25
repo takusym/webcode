@@ -611,22 +611,27 @@ async function cloneReusingSibling(
 ): Promise<void> {
   const sibling = await siblingCheckout(spec);
   if (!sibling) return void (await clone([]));
+  const folder = folderFor(spec);
   try {
     await clone(["--reference-if-able", sibling, "--dissociate"]);
   } catch (e) {
+    // Git keeps the checkout when only a late step fails, such as cloning a
+    // submodule. That isn't the sibling's fault, and a second clone would only
+    // hide the cause behind "destination path already exists".
+    if (existsSync(path.join(folder, ".git"))) throw e;
     // An unusable sibling (damaged, or a partial clone) fails a clone that
-    // would work without it. Git removed the failed attempt. Timeouts
-    // and errors about the remote itself would only repeat.
+    // would work without it. Timeouts and errors about the remote itself would
+    // only repeat.
     const { stderr, message, signal } = e as { stderr?: string; message?: string; signal?: string | null };
     if (signal || classifyError(stderr || message || "") !== "other") throw e;
-    return void (await clone([]));
+    await clone([]);
+  } finally {
+    // With submodules, git also makes later submodule clones look for
+    // alternates in this checkout, which has none any more.
+    if (existsSync(path.join(folder, ".gitmodules")))
+      for (const key of ["alternateLocation", "alternateErrorStrategy"])
+        await git(folder, ["config", "--local", "--unset-all", `submodule.${key}`]).catch(() => {});
   }
-  // With submodules, git also makes later submodule clones look for alternates
-  // in this checkout, which has none any more.
-  const folder = folderFor(spec);
-  if (!existsSync(path.join(folder, ".gitmodules"))) return;
-  for (const key of ["alternateLocation", "alternateErrorStrategy"])
-    await git(folder, ["config", "--local", "--unset-all", `submodule.${key}`]).catch(() => {});
 }
 
 async function doProvision(
