@@ -16,6 +16,7 @@ export type GitStatus = {
   behind: number;
   dirty: boolean;
   hasUpstream: boolean;
+  submodules?: { path: string; changed: boolean }[];
 };
 
 export type FailReason = "branch-not-found" | "repo-not-found" | "missing-git" | "other";

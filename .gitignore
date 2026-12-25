@@ -10,3 +10,4 @@ dist/
 
 # Claude Code per-user settings
 .claude/settings.local.json
+.dev-server.json

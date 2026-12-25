@@ -38,18 +38,14 @@ bun run start
 On first use, portless creates and trusts a local CA. The app is then available
 at `https://webcode.localhost`.
 
-`start` builds the shell once and serves the bundle (`vite preview`), so
-editing this checkout never reloads open tabs; restart to pick up changes.
-When working on webcode itself, `bun run dev` runs the vite dev server with
-HMR instead.
+`start` builds the shell once and serves `dist/` from a front door that also
+proxies VS Code and the terminal, so editing this checkout never reloads open
+tabs. When working on webcode itself, run `bun run dev` (`bun --hot dev-server.ts`, Bun HMR on :4391):
+it writes `.dev-server.json`, and the front door transparently serves the dev
+server on the same URL until it stops (add `?prod=1` to force the built
+bundle). Nothing else restarts.
 
-To use the shell directly without portless:
-
-```sh
-bun run dev:direct
-```
-
-This exposes the Vite shell at `http://localhost:3001`.
+To use the shell directly without portless: `PORT=3001 bun start.ts`.
 
 ## Run at boot and CLI
 
@@ -101,6 +97,28 @@ The service is platform-specific (adapters in `service/`):
   LaunchAgent (`oxmgr service install`; `install` warns if it's missing).
   Logs are oxmgr's, under `~/Library/Application Support/oxmgr/logs/`.
 
+## Terminal status plugins
+
+Edit a TypeScript plugin such as `plugins/git.ts`, run `bun run plugins` from the Webcode
+checkout, then click **Reload status plugins** in one terminal status bar.
+Open tabs on the same origin and mount reload their plugins together.
+This leaves terminal sessions running. Tabs opened before plugin support
+need one page refresh. Changes to the server's Git data require a gateway
+restart.
+
+List compiled filenames such as `git.js` in `plugins/status.json`. Both the full
+build and plugin-only publish compile the matching TypeScript sources.
+Use the `StatusContext` type from `status-plugins.tsx`.
+Each default export receives `{ git, rel }` and returns a detached HTMLElement
+or null. Git can be undefined before the first snapshot. Webcode replaces
+the elements on each update. Keep renderers synchronous and free of global
+listeners, timers and network requests. Plugins run with the page's privileges.
+
+The Git plugin shows the first changed submodule, or the first configured
+one when all are clean. Hover over its path for the full list. An asterisk
+indicates a tracked change. Untracked files are excluded. Submodule status
+comes from the parent Git read, with no additional watchers.
+
 ## URL and provisioning
 
 The canonical path is:
@@ -138,7 +156,7 @@ Start Webcode with a matching base path and allow only your machine’s hostname
 ```sh
 export WEBCODE_BASE_PATH=/webcode
 export __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS="$(tailscale status --json | bun -e 'console.log((await Bun.stdin.json()).Self.DNSName.replace(/\.$/, ""))')"
-bun run dev:direct
+PORT=3001 bun start.ts
 ```
 
 In another terminal, add the private route without replacing other apps:
