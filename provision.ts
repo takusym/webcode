@@ -7,7 +7,8 @@
  *
  *   - missing  -> `git clone --branch <branch> --single-branch
  *                  --recurse-submodules https://github.com/<owner>/<repo>`
- *                  into that dir (independent clone per branch)
+ *                  into that dir (independent clone per branch; objects a
+ *                  sibling checkout already has are copied, not downloaded)
  *   - present  -> `git fetch --prune`; then `git pull --ff-only` **only
  *                  if** the worktree is clean and fast-forwardable —
  *                  otherwise fetch-only (never clobber local work)
@@ -176,7 +177,7 @@ const PROGRESS_RE = /^(remote: )?[\w ]+:\s+(\d{1,3})%/;
  * Like `execFile`, but streams stdout/stderr to `onLine` line by line (git's
  * `\r` progress redraws count as lines) instead of buffering until exit.
  * Resolves with the non-progress stderr; rejects like execFile
- * (`{ message, stderr }`) on a non-zero exit or timeout.
+ * (`{ message, stderr, signal }`) on a non-zero exit or timeout.
  */
 function runStreaming(
   cmd: string,
@@ -223,7 +224,7 @@ function runStreaming(
       clearTimeout(timer);
       const stderr = kept.join("\n");
       if (code === 0) resolve({ stderr });
-      else reject({ message: `${cmd} exited with ${signal ?? code}`, stderr });
+      else reject({ message: `${cmd} exited with ${signal ?? code}`, stderr, signal });
     });
   });
 }
@@ -459,6 +460,19 @@ async function runRepoSetup(
   }
 }
 
+// Running refreshes by worktree folder, so several tabs opening the same repo
+// share one fetch.
+const refreshes = new Map<string, Promise<void>>();
+
+function refreshInBackground(folder: string): Promise<void> {
+  let running = refreshes.get(folder);
+  if (!running) {
+    running = refresh(folder).finally(() => refreshes.delete(folder));
+    refreshes.set(folder, running);
+  }
+  return running;
+}
+
 /**
  * Fire-and-forget remote refresh for an existing worktree: `git fetch`, then
  * `git pull --ff-only` if it's safe (clean, behind, not ahead), then re-run
@@ -466,7 +480,7 @@ async function runRepoSetup(
  * slow fetch never blocks the editor opening; the file watcher broadcasts any
  * resulting status change to the live UI. Best-effort — errors are swallowed.
  */
-async function refreshInBackground(folder: string): Promise<void> {
+async function refresh(folder: string): Promise<void> {
   try {
     await git(folder, ["fetch", "--prune", "origin"]);
     const st = await readStatus(folder);
@@ -575,6 +589,46 @@ export function provision(
   return job.promise;
 }
 
+/**
+ * An existing checkout of the same repo to copy objects from, or null.
+ * Prefers the usual default branches, which share the most history.
+ */
+async function siblingCheckout(spec: RepoSpec): Promise<string | null> {
+  const tree = path.join(WS_ROOT, spec.owner, spec.repo, "tree");
+  const names = await readdir(tree).catch(() => [] as string[]);
+  const candidates = [...new Set(["main", "master", ...names])].map((name) => path.join(tree, name));
+  return candidates.find((dir) => dir !== folderFor(spec) && existsSync(path.join(dir, ".git"))) ?? null;
+}
+
+/**
+ * Run `clone` with options that reuse a sibling checkout's objects, so only
+ * missing ones are downloaded. `--dissociate` copies what is needed: the new
+ * clone never depends on the sibling afterwards.
+ */
+async function cloneReusingSibling(
+  spec: RepoSpec,
+  clone: (options: string[]) => Promise<unknown>,
+): Promise<void> {
+  const sibling = await siblingCheckout(spec);
+  if (!sibling) return void (await clone([]));
+  try {
+    await clone(["--reference-if-able", sibling, "--dissociate"]);
+  } catch (e) {
+    // An unusable sibling (damaged, or a partial clone) fails a clone that
+    // would work without it. Git removed the failed attempt. Timeouts
+    // and errors about the remote itself would only repeat.
+    const { stderr, message, signal } = e as { stderr?: string; message?: string; signal?: string | null };
+    if (signal || classifyError(stderr || message || "") !== "other") throw e;
+    return void (await clone([]));
+  }
+  // With submodules, git also makes later submodule clones look for alternates
+  // in this checkout, which has none any more.
+  const folder = folderFor(spec);
+  if (!existsSync(path.join(folder, ".gitmodules"))) return;
+  for (const key of ["alternateLocation", "alternateErrorStrategy"])
+    await git(folder, ["config", "--local", "--unset-all", `submodule.${key}`]).catch(() => {});
+}
+
 async function doProvision(
   spec: RepoSpec,
   folder: string,
@@ -616,10 +670,11 @@ async function doProvision(
       await mkdir(path.dirname(folder), { recursive: true });
       const url = `https://github.com/${spec.owner}/${spec.repo}`;
       emit({ phase: "clone", text: `git clone ${url}` });
-      await runStreaming(
+      await cloneReusingSibling(spec, (options) => runStreaming(
         "git",
         [
           "clone",
+          ...options,
           "--progress", // stderr isn't a TTY; force the progress lines
           "--branch",
           spec.branch,
@@ -639,7 +694,7 @@ async function doProvision(
           const m = PROGRESS_RE.exec(text);
           emit({ phase: "clone", text, percent: m ? Number(m[2]) : undefined });
         },
-      );
+      ));
       await seedEnvLocal(spec, folder);
       emit({ phase: "setup", text: "running setup-repo.sh" });
       await runRepoSetup(folder, (text) => emit({ phase: "setup", text }));
@@ -696,7 +751,8 @@ export async function createBranch(spec: RepoSpec): Promise<ProvisionResult> {
     await mkdir(path.dirname(folder), { recursive: true });
     const url = `https://github.com/${spec.owner}/${spec.repo}`;
     // Clone the default branch (no --branch), then branch off it locally.
-    await git(WS_ROOT, ["clone", "--recurse-submodules", "--", url, folder]);
+    await cloneReusingSibling(spec, (options) =>
+      git(WS_ROOT, ["clone", ...options, "--recurse-submodules", "--", url, folder]));
     await git(folder, ["switch", "-c", spec.branch]);
     await seedEnvLocal(spec, folder);
     await runRepoSetup(folder);

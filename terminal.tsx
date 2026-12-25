@@ -15,6 +15,7 @@ import "@xterm/xterm/css/xterm.css";
 import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { folderFromShell } from "./terminal-handoff";
 import { WTx } from "./lib/wtx/lib/wtx-react/src";
 import { progressView, provisionFromLocation, type Config, type GitStatus, watchStatusLive } from "./provision-client";
 
@@ -470,21 +471,19 @@ async function main() {
   const root = createRoot(document.getElementById("root")!);
   const status = document.getElementById("status")!;
 
-  let cfg: Config;
-  try {
-    cfg = await (await fetch(appPath("__config"))).json();
-  } catch (e) {
-    status.textContent = `Could not load /__config: ${e}`;
-    return;
-  }
-
   // Repo path arrives as `?repo=<owner>/<repo>/tree/<branch>` (the shell
   // hands off here so terminal.html is served at a clean URL).
   const rel = new URLSearchParams(location.search).get("repo") ?? "";
-  let cwd: string;
-  if (!rel) {
-    cwd = cfg.wsRoot;
-  } else {
+  let cwd = await folderFromShell(rel);
+  if (!cwd && !rel) {
+    try {
+      const cfg: Config = await (await fetch(appPath("__config"))).json();
+      cwd = cfg.wsRoot;
+    } catch (e) {
+      status.textContent = `Could not load /__config: ${e}`;
+      return;
+    }
+  } else if (!cwd) {
     const view = progressView(status, rel);
     const res = await provisionFromLocation(rel, false, view.update);
     view.stop();

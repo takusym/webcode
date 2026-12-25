@@ -11,6 +11,8 @@ webcode provisions the matching checkout under
 `~/ws/<owner>/<repo>/tree/<branch>`, then opens it in VS Code Web. Existing
 worktrees are fetched and only fast-forwarded when clean. Missing worktrees are
 cloned with submodules and their dependencies are installed automatically.
+When another branch of the repository is already checked out, its Git objects
+are copied into the new clone instead of being downloaded again.
 Populated folders without Git metadata offer “Back up and provision again”.
 Recovery moves the original folder into a unique sibling backup directory, then
 clones a fresh checkout. The backup is retained even if cloning fails.
@@ -44,6 +46,10 @@ tabs. When working on webcode itself, run `bun run dev` (`bun --hot dev-server.t
 it writes `.dev-server.json`, and the front door transparently serves the dev
 server on the same URL until it stops (add `?prod=1` to force the built
 bundle). Nothing else restarts.
+
+The front door sends the bundle precompressed with long-lived caching. For
+browsers on other machines it also gzips VS Code's large static files, keeping
+up to 256 MB of results in `node_modules/.cache/webcode-vscode-static`.
 
 To use the shell directly without portless: `PORT=3001 bun start.ts`.
 
