@@ -16,8 +16,9 @@
       [hidden] {
         display: none !important;
       }
-      /* ?ui=both (default): terminal | divider | VS Code. --split is the
-         terminal pane's width, set by shell.ts from the divider drag. */
+      /* ?ui=both (default): terminal full-width until user clicks Show VS Code,
+         then terminal | divider | VS Code. --split is the terminal pane's width,
+         set by shell.ts from the divider drag. */
       #panes {
         display: flex;
         width: 100vw;
@@ -30,10 +31,35 @@
         min-width: 0;
       }
       #term {
+        flex: 1 1 auto;
+      }
+      #panes.split #term {
         flex: 0 0 var(--split, 40%);
       }
-      #frame {
+      #vscode-pane {
         flex: 1 1 0;
+        position: relative;
+        min-width: 0;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+      }
+      #frame {
+        flex: 1 1 auto;
+        width: 100%;
+      }
+      #vscode-status {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0.75rem;
+        padding: 2rem;
+        background: #1e1e1e;
+        color: #ccc;
+        z-index: 2;
       }
       #divider {
         flex: 0 0 5px;
@@ -74,11 +100,14 @@
     </style>
   </head>
   <body>
-    <div id="msg">Loading VS Code…</div>
+    <div id="msg">Loading…</div>
     <div id="panes">
       <iframe id="term" hidden></iframe>
       <div id="divider" hidden title="Drag to resize · double-click to reset"></div>
-      <iframe id="frame" hidden></iframe>
+      <div id="vscode-pane" hidden>
+        <div id="vscode-status" hidden>Starting VS Code…</div>
+        <iframe id="frame" hidden></iframe>
+      </div>
     </div>
     <script type="module" src="/shell.ts"></script>
   </body>

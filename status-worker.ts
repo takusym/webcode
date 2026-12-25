@@ -26,6 +26,7 @@ type GitStatus = {
   behind: number;
   dirty: boolean;
   hasUpstream: boolean;
+  submodules?: { path: string; changed: boolean }[];
 };
 type InMsg = { type: "sub" | "unsub" | "close"; rel?: string; name?: string };
 type OutMsg = {

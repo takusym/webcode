@@ -22,14 +22,13 @@ export function repoPath(pathname: string, base = "/"): string {
   return decodeURIComponent(relative).replace(/^(?:gh|github\.com)(?:\/+|$)/, "");
 }
 
-/** Redirect legacy repository URLs without changing their encoded branch or query. */
+/** Redirect legacy repository URLs under `base` without stripping `base`. */
 export function legacyRepoRedirect(url: string, base = "/"): string | null {
+  base = normalizeBase(base);
+  if (base !== "/" && !url.startsWith(base) && url.startsWith("/gh/")) {
+    return `${base}${url.slice(1)}`;
+  }
   const relative = url.startsWith(base) ? url.slice(base.length) : url.replace(/^\/+/, "");
-  if (relative.startsWith("github.com/")) return `/gh/${relative.slice("github.com/".length)}`;
-  // Only match the complete owner/repo/tree/branch shape, leaving APIs,
-  // assets, and already-canonical short URLs to their own handlers.
-  if (/^(?:gh|api|assets|_vscode|_wtx)\//.test(relative)) return null;
-  if (!/^[^/?#]+\/[^/?#]+\/tree\/[^?#]+(?:[?#].*)?$/.test(relative)) return null;
-  const canonical = `/gh/${relative}`;
-  return canonical === url ? null : canonical;
+  if (relative.startsWith("github.com/")) return `${base}gh/${relative.slice("github.com/".length)}`;
+  return null;
 }

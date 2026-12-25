@@ -148,7 +148,7 @@ async function main() {
  * Accept /gh/<owner>/... and the legacy provider and owner paths.
  */
 function repoPathFromLocation(): string {
-  return repoPath(location.pathname, import.meta.env.BASE_URL);
+  return repoPath(location.pathname, process.env.BUN_PUBLIC_BASE_URL!);
 }
 
 // Tab title controller.
@@ -235,7 +235,7 @@ document.addEventListener("visibilitychange", () => {
 
 /**
  * Keep the title live: subscribe to the worktree's status (over the
- * shared-worker WebSocket, multiplexed across all tabs). Any filesystem change
+ * shared-worker WebSocket, multiplexed across all tabs). Observed root file activity
  * spins the title; git status changes update the settled flags. Works while
  * backgrounded, so the title is a Slack-style at-a-glance indicator.
  */
@@ -246,7 +246,10 @@ function liveTitle(rel: string) {
   // stuck on "Provisioning…".)
   try {
     watchStatusLive(rel, (ev) => {
-      if (ev.status) TS.git = ev.status;
+      if (ev.status) {
+        TS.git = ev.status;
+        postToTerminal({ type: "webcode:git", git: TS.git });
+      }
       if (ev.presence != null) {
         // We're a duplicate when another tab is the canonical (primary) one.
         const isDup =
@@ -266,14 +269,24 @@ function liveTitle(rel: string) {
 }
 
 let dupBanner: HTMLDivElement | null = null;
+const dupChan =
+  typeof BroadcastChannel !== "undefined"
+    ? new BroadcastChannel(`webcode-dup:${location.pathname}`)
+    : null;
+dupChan?.addEventListener("message", (e) => {
+  if (e.data?.type === "close-others" && e.data.keepName !== window.name) {
+    window.close();
+    // Browsers block window.close() on user-opened tabs; blanking the page
+    // tears down its iframes/workers immediately and clears duplicate presence.
+    setTimeout(() => location.replace("about:blank"), 50);
+  }
+});
 
 /**
- * This repo is already open in another (primary) tab. Offer to jump to it.
- * Focus works only via a named-window handle — `window.open("", primaryName)`
- * brings the uniquely-named primary tab forward (plain `window.focus()` on a
- * background tab is blocked by browsers). Then close this duplicate.
+ * This repo is already open in another tab. Offer to close the other tab(s)
+ * from here (since the user is already in this tab).
  */
-function showDupBanner(primaryName: string) {
+function showDupBanner(_primaryName: string) {
   if (dupBanner) return;
   const b = document.createElement("div");
   b.style.cssText =
@@ -283,14 +296,14 @@ function showDupBanner(primaryName: string) {
     "box-shadow:0 2px 10px rgba(0,0,0,.5)";
   b.innerHTML =
     `⧉ Also open in another tab. ` +
-    `<a href="#" id="dup-go" style="color:#ffd479;font-weight:600">Switch &amp; close</a>` +
+    `<a href="#" id="dup-go" style="color:#ffd479;font-weight:600">Close others</a>` +
     ` · <a href="#" id="dup-x" style="color:#bbb;text-decoration:none">dismiss</a>`;
   document.body.appendChild(b);
   dupBanner = b;
   b.querySelector("#dup-go")?.addEventListener("click", (e) => {
     e.preventDefault();
-    window.open("", primaryName); // focus the canonical tab by its window.name
-    window.close(); // close this duplicate (works if it was script-opened)
+    dupChan?.postMessage({ type: "close-others", keepName: window.name });
+    hideDupBanner();
   });
   b.querySelector("#dup-x")?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -451,19 +464,168 @@ function offerRecovery(
   });
 }
 
+let activeFolder = "";
+let activeFrame: HTMLIFrameElement | null = null;
+let activeMsg: HTMLElement | null = null;
+let vscodeVisible = false;
+let vscodeLoaded = false;
+let vscodeStarting = false;
+let messageBridgeReady = false;
+
+function postToTerminal(payload: Record<string, unknown>) {
+  const term = document.getElementById("term") as HTMLIFrameElement | null;
+  term?.contentWindow?.postMessage(payload, location.origin);
+}
+
+function notifyPanelState() {
+  postToTerminal({
+    type: "webcode:vscode-panel",
+    visible: vscodeVisible,
+    starting: vscodeStarting,
+    split: SPLIT,
+  });
+}
+
+async function showVscodePane() {
+  if (!activeFrame || !activeFolder) return;
+  const panes = document.getElementById("panes") as HTMLDivElement;
+  const divider = document.getElementById("divider") as HTMLDivElement;
+  const vscodePane = document.getElementById("vscode-pane") as HTMLDivElement;
+  const vscodeStatus = document.getElementById("vscode-status") as HTMLDivElement;
+
+  vscodeVisible = true;
+  vscodePane.hidden = false;
+  if (SPLIT) {
+    divider.hidden = false;
+    panes.classList.add("split");
+  }
+  if (activeMsg) activeMsg.hidden = true;
+  notifyPanelState();
+
+  if (vscodeLoaded && activeFrame.src && activeFrame.src !== "about:blank") {
+    vscodeStatus.hidden = true;
+    activeFrame.hidden = false;
+    return;
+  }
+  if (vscodeStarting) return;
+
+  vscodeStarting = true;
+  vscodeStatus.innerHTML = "Starting VS Code…";
+  vscodeStatus.hidden = false;
+  activeFrame.hidden = true;
+  notifyPanelState();
+
+  try {
+    const res = await fetch(appPath("api/vscode/start"), { method: "POST" });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (!vscodeVisible) {
+      // User hid the pane while VS Code was starting; keep iframe unloaded
+      // until they click Show again, and refresh status bar so the running
+      // warning appears immediately.
+      postToTerminal({ type: "webcode:vscode-status-refresh" });
+      return;
+    }
+    const targetUrl = appPath(`_vscode/?folder=${encodeURIComponent(toVscodePath(activeFolder))}`);
+    vscodeStatus.innerHTML = "Loading VS Code…";
+    activeFrame.addEventListener(
+      "load",
+      () => {
+        vscodeStatus.hidden = true;
+      },
+      { once: true },
+    );
+    activeFrame.src = targetUrl;
+    activeFrame.hidden = false;
+    vscodeLoaded = true;
+    postToTerminal({ type: "webcode:vscode-status-refresh" });
+  } catch (e) {
+    vscodeStatus.innerHTML =
+      `<strong>Could not start VS Code</strong>` +
+      `<pre>${esc(e instanceof Error ? e.message : String(e))}</pre>` +
+      `<div style="display:flex;gap:.5rem">` +
+      `<button id="vscode-retry">Retry</button>` +
+      (SPLIT ? `<button id="vscode-close">Hide panel</button>` : "") +
+      `</div>`;
+    vscodeStatus.querySelector("#vscode-retry")?.addEventListener("click", () => {
+      void showVscodePane();
+    });
+    vscodeStatus.querySelector("#vscode-close")?.addEventListener("click", () => {
+      hideVscodePane(false);
+    });
+  } finally {
+    vscodeStarting = false;
+    notifyPanelState();
+  }
+}
+
+function hideVscodePane(unload: boolean) {
+  const panes = document.getElementById("panes") as HTMLDivElement;
+  const divider = document.getElementById("divider") as HTMLDivElement;
+  const vscodePane = document.getElementById("vscode-pane") as HTMLDivElement;
+  const vscodeStatus = document.getElementById("vscode-status") as HTMLDivElement;
+
+  vscodeVisible = false;
+  vscodePane.hidden = true;
+  divider.hidden = true;
+  panes.classList.remove("split");
+  vscodeStatus.hidden = true;
+  if (unload && activeFrame) {
+    activeFrame.src = "about:blank";
+    activeFrame.hidden = true;
+    vscodeLoaded = false;
+  }
+  notifyPanelState();
+}
+
+function installMessageBridge() {
+  if (messageBridgeReady) return;
+  messageBridgeReady = true;
+  window.addEventListener("message", (ev) => {
+    if (ev.origin !== location.origin) return;
+    const msg = ev.data as { type?: string } | null;
+    if (!msg || typeof msg.type !== "string") return;
+    if (msg.type === "webcode:term-ready") {
+      if (TS.git) postToTerminal({ type: "webcode:git", git: TS.git });
+      notifyPanelState();
+    } else if (msg.type === "webcode:vscode-show") {
+      void showVscodePane();
+    } else if (msg.type === "webcode:vscode-hide") {
+      hideVscodePane(false);
+    } else if (msg.type === "webcode:vscode-stopped") {
+      hideVscodePane(true);
+    }
+  });
+}
+
 function openVscode(
   frame: HTMLIFrameElement,
   msg: HTMLElement,
   folder: string,
 ) {
-  frame.src = appPath(`_vscode/?folder=${encodeURIComponent(toVscodePath(folder))}`);
-  frame.hidden = false;
-  frame.addEventListener("load", () => (msg.hidden = true), { once: true });
-  if (SPLIT) openTerminal();
+  activeFolder = folder;
+  activeFrame = frame;
+  activeMsg = msg;
+  installMessageBridge();
+
+  if (SPLIT) {
+    // Default (?ui=both): show only the terminal full-width; keep the
+    // right-side VS Code panel hidden and unloaded until the user clicks
+    // "Show VS Code" in the status bar.
+    msg.hidden = true;
+    openTerminal();
+    return;
+  }
+
+  // Explicit `?ui=vscode`: start and show VS Code immediately.
+  void showVscodePane();
 }
 
 const SPLIT_KEY = "webcode.split";
 const SPLIT_DEFAULT = 40;
+let dividerWired = false;
 
 /**
  * Split mode: load the terminal page into the left pane and wire the divider.
@@ -477,7 +639,9 @@ function openTerminal() {
   const rel = repoPathFromLocation();
   term.src = appPath(`terminal.html${rel ? `?repo=${encodeURIComponent(rel)}` : ""}`);
   term.hidden = false;
-  divider.hidden = false;
+
+  if (dividerWired) return;
+  dividerWired = true;
 
   const panes = document.getElementById("panes") as HTMLDivElement;
   const setSplit = (pct: number) => {
