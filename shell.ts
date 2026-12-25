@@ -82,29 +82,33 @@ async function main() {
   localStorage.setItem("vscode.nls.locale", "en");
   document.cookie = `vscode.nls.locale=en;path=${appPath()};max-age=3153600000`;
 
+  const rel = repoPathFromLocation();
+
+  // Provision the repo via the API, surfacing progress + git status. Doesn't
+  // depend on __config, so don't spend a round trip waiting for that first.
+  const view = rel ? progressView(msg, rel) : null;
+  const provisioning = view ? provisionFromLocation(rel, false, view.update) : null;
+
   let cfg: Config;
   try {
     cfg = await (await fetch(appPath("__config"))).json();
   } catch (e) {
+    view?.stop();
     setStatus(msg, `Could not load /__config: ${e}`);
     return;
   }
-
-  const rel = repoPathFromLocation();
 
   // Tag this tab with a unique, discoverable name so a duplicate tab can focus
   // *this* one via window.open("", name). Keyed by repo so it's human-meaningful.
   window.name = `web-code:${rel}#${Math.random().toString(36).slice(2, 8)}`;
 
   // Bare ws root: open it directly, no provisioning.
-  if (!rel) {
+  if (!view || !provisioning) {
     openVscode(frame, msg, cfg.wsRoot);
     return;
   }
 
-  // Provision the repo via the API, surfacing progress + git status.
-  const view = progressView(msg, rel);
-  const result = await provisionFromLocation(rel, false, view.update);
+  const result = await provisioning;
   view.stop();
 
   if (!result.ok) {
@@ -341,7 +345,7 @@ function offerOpenAnyway(
     ?.addEventListener("click", () => {
       setTitle(rel);
       liveTitle(rel);
-      openVscode(frame, msg, folder);
+      openVscode(frame, msg, folder, false);
     });
 }
 
@@ -441,7 +445,7 @@ function offerRecovery(
     `<button id="open-existing">Open existing files</button>`);
   msg.querySelector("#open-existing")?.addEventListener("click", () => {
     setTitle(rel);
-    openVscode(frame, msg, folder);
+    openVscode(frame, msg, folder, false);
   });
   msg.querySelector("#recover")?.addEventListener("click", async () => {
     const view = progressView(msg, rel);
@@ -465,6 +469,8 @@ function offerRecovery(
 }
 
 let activeFolder = "";
+// False when the user opened the folder although provisioning had failed.
+let activeProvisioned = false;
 let activeFrame: HTMLIFrameElement | null = null;
 let activeMsg: HTMLElement | null = null;
 let vscodeVisible = false;
@@ -587,7 +593,16 @@ function installMessageBridge() {
     if (ev.origin !== location.origin) return;
     const msg = ev.data as { type?: string } | null;
     if (!msg || typeof msg.type !== "string") return;
-    if (msg.type === "webcode:term-ready") {
+    if (msg.type === "webcode:folder-request") {
+      // See terminal-handoff.ts. Without a folder the terminal provisions the
+      // repo itself, which reports the error instead of opening a shell in a
+      // directory that may not exist.
+      postToTerminal({
+        type: "webcode:folder",
+        rel: repoPathFromLocation(),
+        folder: activeProvisioned ? activeFolder : null,
+      });
+    } else if (msg.type === "webcode:term-ready") {
       if (TS.git) postToTerminal({ type: "webcode:git", git: TS.git });
       notifyPanelState();
     } else if (msg.type === "webcode:vscode-show") {
@@ -604,8 +619,10 @@ function openVscode(
   frame: HTMLIFrameElement,
   msg: HTMLElement,
   folder: string,
+  provisioned = true,
 ) {
   activeFolder = folder;
+  activeProvisioned = provisioned;
   activeFrame = frame;
   activeMsg = msg;
   installMessageBridge();
@@ -629,8 +646,8 @@ let dividerWired = false;
 
 /**
  * Split mode: load the terminal page into the left pane and wire the divider.
- * Called once provisioning has settled, so terminal.html's own provisioning
- * call finds an existing worktree instead of racing a second clone.
+ * Called once provisioning has settled, so terminal.html can take the folder
+ * from us (terminal-handoff.ts) instead of provisioning again.
  */
 function openTerminal() {
   const term = document.getElementById("term") as HTMLIFrameElement;

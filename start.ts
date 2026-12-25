@@ -223,6 +223,24 @@ async function main() {
       writeFileSync(BUILD_STAMP_FILE, stamp);
     }
   }
+
+  // Clean up on exit. Registered before the first child starts (a signal any
+  // earlier just ends us), so that stopping during startup leaves none behind.
+  let serving: Promise<boolean> | null = null; // did our tailscale mounts go up?
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true; // stop supervisors from respawning during teardown
+    console.log("\n[web-code] shutting down…");
+    for (const c of children.values()) c.kill();
+    // Drop our tailscale mounts so the tailnet URL doesn't dangle at a dead port.
+    const done = Promise.resolve(serving).then((served) =>
+      tailscaleBin && served ? tailscaleServeDown(tailscaleBin) : undefined,
+    );
+    done.finally(() => process.exit(0));
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
   const previewPort = await freePort();
   supervise("bunx", ["vite", "preview", "--host", "127.0.0.1", "--port", String(previewPort), "--strictPort"], "vite shell");
 
@@ -259,14 +277,14 @@ async function main() {
   );
 
   // 5. optional: expose the same shell on the tailnet via Tailscale Serve.
-  let tailscaleServed = false;
-  if (TAILSCALE_SERVE) {
+  if (TAILSCALE_SERVE && !shuttingDown) {
     if (!tailscaleBin) {
       console.warn("[web-code] TAILSCALE_SERVE=1 but the tailscale CLI was not found; skipping");
     } else {
       try {
-        await tailscaleServeUp(tailscaleBin);
-        tailscaleServed = true;
+        const up = tailscaleServeUp(tailscaleBin);
+        serving = up.then(() => true, () => false);
+        await up;
         const tsOrigin = `https://${tsHost ?? "<machine>.<tailnet>.ts.net"}`;
         console.log(
           `[webcode] tailscale serve ${TAILSCALE_MOUNT} -> http://127.0.0.1:${SHELL_PORT}${appBase}\n` +
@@ -277,20 +295,6 @@ async function main() {
       }
     }
   }
-
-  // 6. cleanup on exit
-  const shutdown = () => {
-    if (shuttingDown) return;
-    shuttingDown = true; // stop supervisors from respawning during teardown
-    console.log("\n[web-code] shutting down…");
-    for (const c of children.values()) c.kill();
-    // Drop our tailscale mounts so the tailnet URL doesn't dangle at a dead port.
-    const done =
-      tailscaleBin && tailscaleServed ? tailscaleServeDown(tailscaleBin) : Promise.resolve();
-    done.finally(() => process.exit(0));
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 }
 
 main();

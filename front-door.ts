@@ -2,7 +2,7 @@
  * The stable front door (the port portless / tailscale point at).
  *
  *  - `<base>_vscode/*` -> code-server, `<base>_wtx/*` -> wtx (HTTP + WebSocket)
- *  - files that exist in dist/ are served natively
+ *  - files that exist in dist/ are served natively (see static-assets.ts)
  *  - everything else (SPA routes, /api/*, status socket) goes to the backend:
  *    the live Vite dev server when `.dev-server.json` names one (and the
  *    request has no `?prod=1`), otherwise the internal `vite preview`.
@@ -13,6 +13,8 @@
 
 import { existsSync, readFileSync, statSync, watch } from "node:fs";
 import path from "node:path";
+
+import { serveDistFile, vscodeStaticCompressor } from "./static-assets";
 
 export const DEV_FILE = ".dev-server.json";
 
@@ -29,6 +31,9 @@ export function startFrontDoor(opts: {
   const { root, base } = opts;
   const dist = path.join(root, "dist");
   const devFile = path.join(root, DEV_FILE);
+  const compressVscodeStatic = vscodeStaticCompressor(
+    path.join(root, "node_modules", ".cache", "webcode-vscode-static"),
+  );
 
   // Dev override, kept in memory and refreshed by a file watch (no per-request IO).
   let devPort: number | null = null;
@@ -58,12 +63,12 @@ export function startFrontDoor(opts: {
     return useDev && devPort ? devPort : opts.previewPort;
   };
 
-  const staticFile = (u: URL): Response | null => {
+  const staticFile = (req: Request, u: URL): Response | null => {
     let rel = decodeURIComponent(u.pathname);
     if (base !== "/" && rel.startsWith(base)) rel = rel.slice(base.length - 1);
     const file = path.join(dist, rel);
     if (!file.startsWith(dist + path.sep) || !existsSync(file) || !statSync(file).isFile()) return null;
-    return new Response(Bun.file(file));
+    return serveDistFile(req, file, file.slice(dist.length).replaceAll(path.sep, "/"));
   };
 
   const server = Bun.serve<Upstream>({
@@ -87,7 +92,7 @@ export function startFrontDoor(opts: {
       }
 
       if (port === opts.previewPort) {
-        const hit = staticFile(u);
+        const hit = staticFile(req, u);
         if (hit) return hit;
       }
       const send = async (t: URL) => {
@@ -96,20 +101,25 @@ export function startFrontDoor(opts: {
         // no allowlist, so vouch for `tailscale serve` hosts here (the
         // counterpart of vite.config.ts `preview.allowedHosts`).
         if (port === devPort && u.hostname.endsWith(".ts.net")) reqHeaders.set("host", t.host);
+        // fetch() would otherwise ask for encodings the browser didn't offer.
+        if (!reqHeaders.has("accept-encoding")) reqHeaders.set("accept-encoding", "identity");
         const res = await fetch(t, {
           method: req.method,
           headers: reqHeaders,
           body: req.body,
           redirect: "manual",
-          // @ts-expect-error bun/undici streaming request bodies
-          duplex: "half",
-        });
-        // Bun's fetch() decompresses the body automatically; forwarding the
-        // upstream content-encoding/content-length/transfer-encoding headers
-        // causes reverse proxies (e.g. Tailscale Serve) to abort the stream.
+          decompress: false,
+          duplex: "half", // bun/undici streaming request bodies
+        } as BunFetchRequestInit);
+        if (port === opts.vscodePort) {
+          const compressed = await compressVscodeStatic(req, res);
+          if (compressed) return compressed;
+        }
+        // The body is forwarded as received (`decompress: false`), so its
+        // content-encoding and content-length still describe it. They must
+        // match the body: reverse proxies (e.g. Tailscale Serve) abort the
+        // stream otherwise. Transfer-encoding is per connection; Bun sets it.
         const headers = new Headers(res.headers);
-        headers.delete("content-encoding");
-        headers.delete("content-length");
         headers.delete("transfer-encoding");
         return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
       };

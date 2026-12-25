@@ -1,4 +1,5 @@
 import { publishPlugins } from "./scripts/publish-plugins";
+import { precompressAssets } from "./static-assets";
 import { appBase } from "./server-base";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +46,7 @@ export default defineConfig({
   plugins: [
     react(),
     { name: "webcode-status-plugins", apply: "build", writeBundle: options => publishPlugins(options.dir) },
+    { name: "webcode-precompress", apply: "build", writeBundle: options => precompressAssets(options.dir!) },
     {
       name: "web-code-shell",
       // The preview server that serves the built shell (`start.ts`). Dev
